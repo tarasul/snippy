@@ -7,6 +7,7 @@
 import os
 import logging
 import time
+import asyncio
 from azure.ai.projects.aio import AIProjectClient
 from azure.ai.projects.models import AsyncFunctionTool
 from azure.identity.aio import DefaultAzureCredential
@@ -90,8 +91,8 @@ async def generate_deep_wiki(chat_history: str = "", user_query: str = "") -> st
             logger.info("Chat history preview: %s", chat_history[:200] + "..." if len(chat_history) > 200 else chat_history)
         logger.info("User query: %s", user_query)
         
-        # Log the system prompt for debugging and transparency
-        logger.info("System prompt:\n%s", _DEEP_WIKI_SYSTEM_PROMPT)
+        # Log the system prompt only at debug level to avoid verbose info logs
+        logger.debug("System prompt:\n%s", _DEEP_WIKI_SYSTEM_PROMPT)
         
         # Create an Azure credential for authentication
         logger.info("Initializing Azure authentication")
@@ -116,78 +117,94 @@ async def generate_deep_wiki(chat_history: str = "", user_query: str = "") -> st
                     model=os.environ["AGENTS_MODEL_DEPLOYMENT_NAME"]
                 )
                 logger.info("Created agent: %s with tool: vector_search", agent.name)
-                
-                # Create a conversation thread for the agent
-                logger.info("Creating conversation thread")
-                thread = await project_client.agents.create_thread()
-                
-                # Add chat history if provided
-                if chat_history:
-                    logger.info("Adding chat history to thread")
+
+                try:
+                    # Create a conversation thread for the agent
+                    logger.info("Creating conversation thread")
+                    thread = await project_client.agents.create_thread()
+
+                    # Add chat history if provided
+                    if chat_history:
+                        logger.info("Adding chat history to thread")
+                        await project_client.agents.create_message(
+                            thread_id=thread.id,
+                            role="user",
+                            content=chat_history
+                        )
+
+                    # Add the user's query or default message
+                    final_query = user_query if user_query else "Generate a comprehensive wiki documentation."
+                    logger.info("Adding user query to thread: %s", final_query)
                     await project_client.agents.create_message(
                         thread_id=thread.id,
                         role="user",
-                        content=chat_history
+                        content=final_query
                     )
-                
-                # Add the user's query or default message
-                final_query = user_query if user_query else "Generate a comprehensive wiki documentation."
-                logger.info("Adding user query to thread: %s", final_query)
-                await project_client.agents.create_message(
-                    thread_id=thread.id,
-                    role="user",
-                    content=final_query
-                )
-                
-                # Start the agent's execution
-                logger.info("Starting agent execution")
-                run = await project_client.agents.create_run(
-                    thread_id=thread.id,
-                    agent_id=agent.id
-                )
-                
-                # Monitor the agent's progress and handle tool calls
-                tool_call_count = 0
-                while True:
-                    run = await project_client.agents.get_run(thread_id=thread.id, run_id=run.id)
-                    logger.info("Agent run status: %s", run.status)
-                    
-                    if run.status == "completed":
-                        logger.info("Agent run completed successfully")
-                        break
-                    elif run.status == "failed":
-                        logger.error("Agent run failed with : %s", run)
-                        raise Exception("Agent run failed")
-                    elif run.status == "requires_action":
-                        # Handle tool calls from the agent
-                        tool_calls = run.required_action.submit_tool_outputs.tool_calls
-                        logger.info("Agent requires action with %d tool calls", len(tool_calls))
-                        tool_outputs = []
-                        for tool_call in tool_calls:
-                            logger.info("Agent %s calling tool: %s with arguments: %s", 
-                                      agent.name, 
-                                      tool_call.function.name,
-                                      tool_call.function.arguments)
-                            output = await functions.execute(tool_call)
-                            logger.info("Tool call completed with output length: %d", len(str(output)))
-                            tool_outputs.append({
-                                "tool_call_id": tool_call.id,
-                                "output": output
-                            })
-                            tool_call_count += 1
-                        await project_client.agents.submit_tool_outputs_to_run(
-                            thread_id=thread.id,
-                            run_id=run.id,
-                            tool_outputs=tool_outputs
-                        )
-                
-                # Get the final response from the agent
-                logger.info("Retrieving final response from agent")
-                messages = await project_client.agents.list_messages(thread_id=thread.id)
-                response = str(messages.data[0].content[0].text.value)
-                logger.info("Wiki documentation generated by %s (%d tool calls). Response length: %d", 
-                          agent.name, tool_call_count, len(response))
-                return response
+
+                    # Start the agent's execution
+                    logger.info("Starting agent execution")
+                    run = await project_client.agents.create_run(
+                        thread_id=thread.id,
+                        agent_id=agent.id
+                    )
+
+                    # Monitor the agent's progress and handle tool calls.
+                    # A timeout prevents infinite blocking if the run gets stuck.
+                    _MAX_POLL_SECONDS = 300
+                    _POLL_INTERVAL = 2
+                    tool_call_count = 0
+                    deadline = time.monotonic() + _MAX_POLL_SECONDS
+                    while True:
+                        if time.monotonic() > deadline:
+                            raise TimeoutError(f"Agent run did not complete within {_MAX_POLL_SECONDS}s")
+                        run = await project_client.agents.get_run(thread_id=thread.id, run_id=run.id)
+                        logger.info("Agent run status: %s", run.status)
+
+                        if run.status == "completed":
+                            logger.info("Agent run completed successfully")
+                            break
+                        elif run.status == "failed":
+                            logger.error("Agent run failed with : %s", run)
+                            raise Exception("Agent run failed")
+                        elif run.status == "requires_action":
+                            # Handle tool calls from the agent
+                            tool_calls = run.required_action.submit_tool_outputs.tool_calls
+                            logger.info("Agent requires action with %d tool calls", len(tool_calls))
+                            tool_outputs = []
+                            for tool_call in tool_calls:
+                                logger.info("Agent %s calling tool: %s with arguments: %s",
+                                          agent.name,
+                                          tool_call.function.name,
+                                          tool_call.function.arguments)
+                                output = await functions.execute(tool_call)
+                                logger.info("Tool call completed with output length: %d", len(str(output)))
+                                tool_outputs.append({
+                                    "tool_call_id": tool_call.id,
+                                    "output": output
+                                })
+                                tool_call_count += 1
+                            await project_client.agents.submit_tool_outputs_to_run(
+                                thread_id=thread.id,
+                                run_id=run.id,
+                                tool_outputs=tool_outputs
+                            )
+                        else:
+                            await asyncio.sleep(_POLL_INTERVAL)
+
+                    # Get the final response from the agent
+                    logger.info("Retrieving final response from agent")
+                    messages = await project_client.agents.list_messages(thread_id=thread.id)
+                    response = str(messages.data[0].content[0].text.value)
+                    logger.info("Wiki documentation generated by %s (%d tool calls). Response length: %d",
+                              agent.name, tool_call_count, len(response))
+                    return response
+                finally:
+                    # Always delete the agent to free cloud resources
+                    try:
+                        await project_client.agents.delete_agent(agent.id)
+                        logger.info("Deleted agent: %s", agent.id)
+                    except Exception as cleanup_err:
+                        logger.warning("Failed to delete agent %s: %s", agent.id, cleanup_err)
                 
     except Exception as e:
         logger.error("Wiki generation failed with error: %s", str(e), exc_info=True)

@@ -82,9 +82,9 @@ async def vector_search(query: str, k: int = 30, project_id: str = "default-proj
                     return json.dumps(results)
 
     except Exception as e:
-        # Log any errors and return an error payload
+        # Log any errors server-side and return a generic error payload to callers
         logger.error("Vector search failed with error: %s", str(e), exc_info=True)
-        return json.dumps({"error": str(e)})
+        return json.dumps({"error": "Vector search failed"})
     finally:
         # Close Cosmos DB connections to clean up resources
         logger.info("Closing Cosmos DB connections")
